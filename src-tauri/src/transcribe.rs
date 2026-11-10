@@ -136,7 +136,8 @@ impl Engine {
         let state = context.create_state().map_err(|e| e.to_string())?;
         Ok(Engine { _context: context, state })
     }
-    pub fn language(&mut self, audio: &[f32], chunk: (u64, u64)) -> Option<&'static str> { language(&mut self.state, audio, chunk, LIVE_THREADS) }
+    /// The language of the chunk transcribed last, as Whisper detected it or was told.
+    pub fn spoken(&self) -> Option<&'static str> { whisper_rs::get_lang_str(self.state.full_lang_id_from_state()) }
     /// One chunk of `audio` as pieces timed in ms from the start of `audio`.
     pub fn pieces(&mut self, audio: &[f32], chunk: (u64, u64), speech: &[(u64, u64)], language: &str) -> Result<Vec<Piece>, String> {
         let mut pieces = transcribe_span(&mut self.state, audio, chunk, language, LIVE_THREADS)?;

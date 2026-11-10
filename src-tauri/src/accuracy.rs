@@ -327,9 +327,9 @@ mod tests {
             let transcribed = started.elapsed();
             #[cfg(target_os = "macos")]
             {
-                use crate::speakers::{label, tuned, EMBEDDING, SEGMENTATION, SHIFT, THRESHOLD};
+                use crate::speakers::{label, settle, tuned, EMBEDDING, SEGMENTATION, SHIFT, THRESHOLD};
                 let call = samples(&dir.join("system.wav")).unwrap();
-                let split = |threshold| tuned(&models.join(SEGMENTATION), &models.join(EMBEDDING), &call, threshold, SHIFT).unwrap();
+                let split = |threshold| settle(tuned(&models.join(SEGMENTATION), &models.join(EMBEDDING), &call, threshold, SHIFT).unwrap());
                 // QUIETNOTE_THRESHOLDS=0.6,0.8,1.0 also scores telling voices apart at those thresholds.
                 for threshold in std::env::var("QUIETNOTE_THRESHOLDS").unwrap_or_default().split(',').filter_map(|t| t.trim().parse::<f32>().ok()) {
                     let mut pieces = system.clone();

@@ -503,10 +503,16 @@ function Shell() {
     try { await storage.saveMetadata(next.metadata); upsert(next); }
     catch (e) { setProblem(`Couldn’t update this meeting. ${String(e)}`); }
   }
-  async function sent(id: string, service: storage.Service, target: string, links: IssueLink[]) {
+  async function sent(id: string, service: storage.Service, target: string, links: IssueLink[]): Promise<boolean> {
     changePreference(`send.${service}`, target);
     const latest = records.current.find(m => m.metadata.id === id);
-    if (latest && links.length) await persist(id, links.reduce((markdown, l) => linkAction(markdown, l.index, l.label, l.url), latest.markdown));
+    if (!latest) return false;
+    if (links.length) {
+      const markdown = links.reduce((text, l) => linkAction(text, l.index, l.label, l.url), latest.markdown);
+      await persist(id, markdown);
+      return dirty.current.get(id) !== markdown;
+    }
+    return true;
   }
   async function openArchive() {
     try { await storage.openArchive(); } catch (e) { setProblem(`Couldn’t open the archive folder. ${String(e)}`); }

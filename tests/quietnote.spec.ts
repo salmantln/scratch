@@ -558,6 +558,8 @@ async function mockDesktop(page: Page, fixture: Fixture) {
       suggestions: null as unknown,
       saved: '',
       savedPath: '',
+      failSave: false,
+      connections: {} as Record<string, { account: string }>,
       // The last native menu (`Menu.new`) and how many times one popped up; `choose` clicks one of its items.
       menu: null as null | { items: unknown[] },
       menus: 0,
@@ -615,7 +617,9 @@ async function mockDesktop(page: Page, fixture: Fixture) {
           case 'load_meeting_archive': return { root: '/archive', projects: [...new Set(meetings.map(m => m.metadata.project))], meetings };
           case 'get_notes_folder': return '/archive';
           case 'quietnote_preferences': if (args.value) state.preferences = args.value; return state.preferences;
-          case 'connector_status': return {};
+          case 'connector_status': return state.connections;
+          case 'connector_targets': return [{ id: 'team-1', name: 'ENG · Engineering' }];
+          case 'connector_send': return (args.items as unknown[]).map((_, i) => ({ label: `ENG-${i + 12}`, url: `https://linear.app/test/issue/ENG-${i + 12}`, error: null }));
           case 'connector_sign_in_services': return state.signInServices;
           case 'connector_app_icons': return {};
           case 'connector_sign_in': return new Promise((resolve, reject) => { state.pendingSignIn = { service: args.service, resolve, reject }; });
@@ -660,7 +664,7 @@ async function mockDesktop(page: Page, fixture: Fixture) {
           case 'capture_set_device': state.devices = { ...state.devices, selected: args.name }; return null;
           case 'transcribe_meeting': return update(args.meetingId, { status: 'processing', error: null });
           case 'transcript_data': return state.transcriptData;
-          case 'save_file_direct': state.saved = args.content; state.savedPath = args.path; return { path: args.path, content: args.content, title: '', modified: 0 };
+          case 'save_file_direct': if (state.failSave) throw 'Disk is full'; state.saved = args.content; state.savedPath = args.path; return { path: args.path, content: args.content, title: '', modified: 0 };
           case 'license_status': return state.license;
           case 'license_activate': if (typeof state.licenseAnswer === 'string') throw state.licenseAnswer; state.license = { available: true, license: state.licenseAnswer }; return state.licenseAnswer;
           case 'license_remove': state.license = { available: true, license: null }; return null;
@@ -697,7 +701,7 @@ async function mockDesktop(page: Page, fixture: Fixture) {
     };
   }, fixture);
 }
-type Mock = { state: { calls: string[]; preferences: Record<string, unknown>; capture: Record<string, unknown>; transcriptData: unknown; devices: { devices: string[]; selected: string | null }; draft: unknown; compact: boolean; summaryKey: boolean; suggestions: unknown; apple: Record<string, unknown>; answer: unknown; asked: { meetingId: string; question: string }[]; saved: string; savedPath: string; menu: null | { items: { text: string; items?: { text: string }[] }[] }; menus: number }; emit: (event: string, payload: unknown) => void; meetings: ReturnType<typeof makeMeeting>[]; choose: (text: string) => boolean };
+type Mock = { state: { calls: string[]; preferences: Record<string, unknown>; capture: Record<string, unknown>; transcriptData: unknown; devices: { devices: string[]; selected: string | null }; draft: unknown; compact: boolean; summaryKey: boolean; suggestions: unknown; apple: Record<string, unknown>; answer: unknown; asked: { meetingId: string; question: string }[]; saved: string; savedPath: string; failSave: boolean; connections: Record<string, { account: string }>; menu: null | { items: { text: string; items?: { text: string }[] }[] }; menus: number }; emit: (event: string, payload: unknown) => void; meetings: ReturnType<typeof makeMeeting>[]; choose: (text: string) => boolean };
 /** Runs `fn` in the page with the mock. It's serialized, so it can't use variables from the test. */
 const qn = <T,>(page: Page, fn: (qn: Mock) => T) => page.evaluate(`(${fn.toString()})(window.__qn)`) as Promise<T>;
 const writes = ['save_meeting_metadata', 'render_transcripts', 'create_meeting_bundle', 'capture_start', 'capture_stop', 'transcribe_meeting'];
@@ -838,6 +842,11 @@ test('K: New meeting records with one press, or creates without recording; recor
   await expect(compress).toHaveCount(0);
   await deleteAudio.click();
   await settingsPage(page, 'Recording');
+  const fastEnglish = page.getByRole('switch', { name: 'Faster English-only live transcript' });
+  await expect(fastEnglish).not.toBeChecked();
+  await fastEnglish.click();
+  await expect.poll(() => qn(page, q => q.state.preferences.fastEnglishLiveTranscript)).toBe(true);
+  await fastEnglish.click();
   await page.getByRole('switch', { name: 'Remove filler words' }).click();
   await expect(page.getByRole('switch', { name: 'Remove filler words' })).not.toBeChecked();
   await expect.poll(() => qn(page, q => q.state.calls.includes('render_transcripts'))).toBe(true);
@@ -2058,6 +2067,29 @@ test('AG: without sign-in built in, Linear and GitHub still connect with a paste
   await linear.getByRole('button', { name: 'Connect' }).click();
   await expect(linear.getByPlaceholder('Paste your key')).toBeFocused();
   expect(await qn(page, q => q.state.calls.includes('connector_sign_in'))).toBe(false);
+});
+
+test('AG1: a failed local link save retries without creating another issue', async ({ page }) => {
+  const meeting = makeMeeting('Design review', 'Acme');
+  meeting.markdown = appendAction(meeting.markdown, 'Maya — send the plan');
+  await mockDesktop(page, { meetings: [meeting] });
+  await page.addInitScript(() => {
+    const state = (window as unknown as { __qn: { state: { failSave: boolean; connections: Record<string, { account: string }> } } }).__qn.state;
+    state.failSave = true;
+    state.connections = { linear: { account: 'Maya' } };
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Design review', exact: true }).click();
+  await page.getByRole('button', { name: 'Send to Linear…' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Create 1 issue' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('issues were created, but their links haven’t been saved');
+  expect(await qn(page, q => q.state.calls.filter(c => c === 'connector_send').length)).toBe(1);
+  await qn(page, q => { q.state.failSave = false; });
+  await dialog.getByRole('button', { name: 'Retry saving links' }).click();
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  await expect.poll(() => qn(page, q => q.state.saved)).toContain('[ENG-12](https://linear.app/test/issue/ENG-12)');
+  expect(await qn(page, q => q.state.calls.filter(c => c === 'connector_send').length)).toBe(1);
 });
 
 test('AG2: a meeting is deleted only after asking, and on desktop it goes to the Trash; never while it’s being transcribed', async ({ page }) => {

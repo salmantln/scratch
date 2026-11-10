@@ -44,23 +44,33 @@ and `quote` is a short phrase of three to twelve words copied word for word from
 An action's owner is a person's name only if the transcript says who will do it, \"You\" if the person who recorded committed to it, \
 and otherwise an empty string. Never guess a name.
 
+An action says who will do what in your own words; a line of the transcript copied out is not one, and neither is an \
+answer, a greeting or something that already happened. Most stretches of a meeting have none.
 A wrong action item is worse than a missing one: when unsure, leave it out. An empty list is fine. \
-Write in the language of the meeting.";
+Write the summary and the actions in the language the transcript is in, whatever language these instructions are in.";
 
-fn schema() -> Value {
+/// How many action items a whole meeting is asked for, and how many lines a section of enhanced notes.
+const ACTIONS: usize = 10;
+const SECTION_LINES: usize = 6;
+/// What one of `parts` may add to a list a whole meeting gets `whole` of, so a long meeting read in parts
+/// ends up with about as much as a short one read at once, and each answer stays short enough to fit.
+/// `least` is 2 or more: Apple Intelligence fails on a list limited to one.
+fn share(whole: usize, parts: usize, least: usize) -> usize { whole.div_ceil(parts.max(1)).max(least) }
+
+fn schema(actions: usize) -> Value {
     let item = json!({
         "type": "object", "additionalProperties": false, "required": ["text", "owner", "at", "quote"],
         "properties": { "text": { "type": "string" }, "owner": { "type": "string" }, "at": { "type": "string" }, "quote": { "type": "string" } }
     });
     json!({
         "type": "object", "additionalProperties": false, "required": ["summary", "actions"],
-        "properties": { "summary": { "type": "string" }, "actions": { "type": "array", "maxItems": 10, "items": item } }
+        "properties": { "summary": { "type": "string" }, "actions": { "type": "array", "maxItems": actions, "items": item } }
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Draft { summary: String, actions: Vec<Claim> }
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Claim { text: String, #[serde(default)] owner: String, at: String, quote: String }
 /// A suggested action item and the transcript line it cites.
 #[derive(Debug, Serialize, PartialEq)]
@@ -159,7 +169,7 @@ async fn each_part<T: DeserializeOwned>(model: &mut impl Respond, parts: Vec<Par
     while let Some(part) = queue.pop_front() {
         if done + queue.len() > 0 { progress(done + 1, done + queue.len() + 1); }
         match model.respond(request.system, &(request.content)(&part.text()), &request.schema, request.reserve).await {
-            Ok(json) => match serde_json::from_str(&json) {
+            Ok(json) => match raw(json) {
                 Ok(answer) => answered.push((part, answer)),
                 Err(_) => (skipped, unreadable) = (true, true),
             },
@@ -176,6 +186,12 @@ async fn each_part<T: DeserializeOwned>(model: &mut impl Respond, parts: Vec<Par
         return Err(if unreadable { UNREADABLE.into() } else if skipped { "The model declined to read this meeting.".into() } else { "This meeting has nothing to read.".into() });
     }
     Ok((answered, skipped))
+}
+/// A part's answer read as `T`; the live tests print it first when asked (`QUIETNOTE_TEST_RAW`).
+fn raw<T: DeserializeOwned>(json: String) -> serde_json::Result<T> {
+    #[cfg(test)]
+    if std::env::var("QUIETNOTE_TEST_RAW").is_ok() { println!("{json}"); }
+    serde_json::from_str(&json)
 }
 const UNREADABLE: &str = "The model’s answer couldn’t be read. Try again.";
 #[cfg(test)]
@@ -206,15 +222,23 @@ fn owner(turns: &[Turn], owner: &str) -> String {
     let speaker = turns.iter().any(|t| t.speaker == owner);
     if owner != "Others" && (owner == "You" || speaker || named) { owner.into() } else { String::new() }
 }
-/// Keeps only the claims that trace back to `read` (the turns the model was given), once each. Owners are
-/// checked against the whole meeting, `all`, since a name may be said in another part.
+/// Whether `text` only repeats the line it cites: its quote and nothing else, word for word from the turn.
+/// A small model asked for action items or notes often hands the transcript back, where every line
+/// cites itself perfectly.
+fn copied(turn: &Turn, text: &str, quote: &str) -> bool {
+    let text = words(text.strip_prefix(&format!("{}:", turn.speaker)).unwrap_or(text));
+    contains(&text, &words(quote)) && (contains(&words(&turn.clean()), &text) || contains(&words(&turn.text), &text))
+}
+/// Keeps only the claims that trace back to `read` (the turns the model was given), once each, and that say
+/// more than the line they cite. Owners are checked against the whole meeting, `all`, since a name may be
+/// said in another part.
 fn ground(read: &[Turn], all: &[Turn], draft: Draft) -> Suggestions {
     let mut dropped = 0;
     let mut actions: Vec<Cited> = Vec::new();
     for claim in draft.actions {
         let text = claim.text.trim().to_string();
         match cited(read, &claim) {
-            Some(turn) if !text.is_empty() && !actions.iter().any(|k| k.text.eq_ignore_ascii_case(&text)) =>
+            Some(turn) if !text.is_empty() && !copied(turn, &text, &claim.quote) && !actions.iter().any(|k| k.text.eq_ignore_ascii_case(&text)) =>
                 actions.push(Cited { owner: owner(all, &claim.owner), text, at_ms: turn.start_ms, quote: claim.quote.trim().into() }),
             _ => dropped += 1,
         }
@@ -326,12 +350,12 @@ impl Provider {
     fn context(&self) -> Option<usize> {
         match self { Provider::Anthropic(_) => None, Provider::Ollama(_) => Some(OLLAMA_CONTEXT), Provider::Apple(session) => Some(session.context) }
     }
-    /// The transcript tokens one request can carry beside `system`, `extra` (notes, a question) and an
-    /// answer of `reserve` tokens, with a margin since tokens are estimated. `None`: the whole meeting.
+    /// The transcript tokens one request can carry beside `system` (and the line naming the language, added
+    /// to a meeting read in parts), `extra` (notes, a question) and an answer of `reserve` tokens, with a margin since tokens are estimated. `None`: the whole meeting.
     /// `long` says what to shorten when there's no room for the transcript.
     fn budget(&self, system: &str, extra: &str, reserve: usize, long: &str) -> Result<Option<usize>, String> {
         let Some(context) = self.context() else { return Ok(None) };
-        let room = context.saturating_sub(est_tokens(system) + est_tokens(extra) + reserve) * 9 / 10;
+        let room = context.saturating_sub(est_tokens(system) + est_tokens(extra) + reserve + LANGUAGE_ROOM) * 9 / 10;
         if room < 300 { return Err(long.into()); }
         Ok(Some(room))
     }
@@ -359,11 +383,42 @@ fn progress(app: &AppHandle, meeting_id: &str, kind: &'static str) -> impl Fn(us
     move |done, total| { let _ = app.emit("quietnote://suggest-progress", json!({ "meetingId": id, "kind": kind, "done": done, "total": total })); }
 }
 /// One small extra request: the parts' summaries or titles made into one.
-async fn combine(provider: &mut Provider, system: &str, items: &[String], field: &str, reserve: usize) -> Option<String> {
+async fn combine(provider: &mut impl Respond, system: &str, items: &[String], field: &str, reserve: usize) -> Option<String> {
     let schema = json!({ "type": "object", "additionalProperties": false, "required": [field], "properties": { field: { "type": "string" } } });
     let list = items.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n");
     let json = provider.respond(system, &list, &schema, reserve).await.ok()?;
     serde_json::from_str::<Value>(&json).ok()?[field].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+/// The language a meeting read in parts is in ("Dutch"), asked once from its first lines, so every part and
+/// the summary made of them are written in it: a small model told only to match the transcript answers
+/// some parts in English. `None` when the answer isn't a language's name.
+async fn language(provider: &mut impl Respond, parts: &[Part]) -> Option<String> {
+    let start = parts.first()?.lines.iter().take(30).map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n");
+    let schema = json!({ "type": "object", "additionalProperties": false, "required": ["language"], "properties": { "language": { "type": "string" } } });
+    let json = provider.respond(LANGUAGE, &start, &schema, 30).await.ok()?;
+    let name = serde_json::from_str::<Value>(&json).ok()?["language"].as_str()?.trim().to_string();
+    (!name.is_empty() && name.chars().count() <= 30 && name.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '-')).then_some(name)
+}
+/// `system` for a meeting read in parts: the same instructions, naming the language to write in.
+async fn in_language(provider: &mut impl Respond, parts: &[Part], system: &str) -> (String, Option<String>) {
+    let language = if parts.len() > 1 { language(provider, parts).await } else { None };
+    (match &language { Some(l) => format!("{system}\nThe transcript is in {l}: write in {l}."), None => system.into() }, language)
+}
+/// The parts' summaries as one, in `language` when it's known. When they don't fit one request, or its answer is cut off, each half is
+/// made into one first; only two that still can't be combined are left one after the other.
+async fn whole(provider: &mut impl Respond, mut summaries: Vec<String>, language: Option<String>) -> String {
+    let system = match language { Some(l) => format!("{SUMMARIES} Write it in {l}."), None => format!("{SUMMARIES} Write it in the language most of them are in.") };
+    let system = system.as_str();
+    loop {
+        if summaries.len() < 2 { return summaries.pop().unwrap_or_default(); }
+        if let Some(one) = combine(provider, system, &summaries, "summary", SUMMARY_RESERVE).await { return one; }
+        if summaries.len() == 2 { return summaries.join(" "); }
+        let mut halves = Vec::new();
+        for half in [&summaries[..summaries.len() / 2], &summaries[summaries.len() / 2..]] {
+            halves.push(match half { [one] => one.clone(), _ => combine(provider, system, half, "summary", SUMMARY_RESERVE).await.unwrap_or_else(|| half.join(" ")) });
+        }
+        summaries = halves;
+    }
 }
 /// A recorded meeting's transcript turns (none for a typed or example transcript), and its folder.
 fn recorded(app: &AppHandle, meeting_id: &str) -> Result<(PathBuf, Vec<Turn>, PathBuf), String> {
@@ -381,13 +436,17 @@ const SUGGEST_RESERVE: usize = 700;
 const NOTES_RESERVE: usize = 1000;
 const NAMES_RESERVE: usize = 300;
 const ASK_RESERVE: usize = 400;
+const SUMMARY_RESERVE: usize = 500;
+const LANGUAGE_ROOM: usize = 30;
 /// What to shorten when a request leaves no room for the transcript, per kind of request.
 const SUGGEST_LONG: &str = "This model can’t read the transcript beside its instructions. Use Claude.";
 const NOTES_LONG: &str = "Your notes are too long for this model to read with the transcript. Shorten them, or use Claude.";
 const NAMES_LONG: &str = "The invite lists too many people for this model to read with the transcript. Use Claude.";
 const ASK_LONG: &str = "Your question is too long for this model to read with the transcript. Ask a shorter one, or use Claude.";
 const SUMMARIES: &str = "These are summaries of consecutive parts of one meeting, in order. Write one summary of the whole meeting: \
-two to four short sentences on what it covered and where it ended up, plain prose, using only what they say. Write in their language.";
+two to four short sentences on what it covered and where it ended up, plain prose, using only what they say, without repeating \
+\"the meeting\" in each.";
+const LANGUAGE: &str = "These are the first lines of a meeting's transcript. Return the English name of the language they are spoken in, for example \"Dutch\".";
 const TITLES: &str = "These are titles suggested for consecutive parts of one meeting, in order. Return one title for the whole meeting, \
 two to six words like a calendar event's, using only topics and names from them.";
 
@@ -413,16 +472,16 @@ pub async fn summary_suggest(app: AppHandle, meeting_id: String) -> Result<Sugge
     let (root, turns, _) = recorded(&app, &meeting_id)?;
     if !spoken(&turns) { return Err("This meeting has no recorded transcript to summarize.".into()); }
     let mut provider = Provider::open(&root, &progress(&app, &meeting_id, "suggest")).await?;
-    let parts = provider.parts(&turns, INSTRUCTIONS, "", SUGGEST_RESERVE, SUGGEST_LONG)?;
-    let request = Request { system: INSTRUCTIONS, content: &|t| t.to_string(), schema: schema(), reserve: SUGGEST_RESERVE };
-    let (answered, skipped) = each_part::<Draft>(&mut provider, parts, &request, &progress(&app, &meeting_id, "suggest")).await?;
-    let grounded = answered.into_iter().map(|(part, draft)| ground(&part.turns(&turns), &turns, draft)).collect();
+    suggest(&mut provider, &turns, &progress(&app, &meeting_id, "suggest")).await
+}
+async fn suggest(provider: &mut Provider, turns: &[Turn], progress: &(dyn Fn(usize, usize) + Sync)) -> Result<Suggestions, String> {
+    let parts = provider.parts(turns, INSTRUCTIONS, "", SUGGEST_RESERVE, SUGGEST_LONG)?;
+    let (system, language) = in_language(provider, &parts, INSTRUCTIONS).await;
+    let request = Request { system: &system, content: &|t| t.to_string(), schema: schema(share(ACTIONS, parts.len(), 2)), reserve: SUGGEST_RESERVE };
+    let (answered, skipped) = each_part::<Draft>(provider, parts, &request, progress).await?;
+    let grounded = answered.into_iter().map(|(part, draft)| ground(&part.turns(turns), turns, draft)).collect();
     let (summaries, mut merged) = merge_suggestions(grounded);
-    merged.summary = match summaries.len() {
-        0 => String::new(),
-        1 => summaries[0].clone(),
-        _ => combine(&mut provider, SUMMARIES, &summaries, "summary", 300).await.unwrap_or_else(|| summaries.join(" ")),
-    };
+    merged.summary = whole(provider, summaries, language).await;
     merged.partial = skipped;
     Ok(merged)
 }
@@ -442,20 +501,23 @@ Return the template's sections, in its order and with its headings exactly, each
 - An item from the transcript has `source` \"transcript\", `at` the timestamp of the line it comes from copied exactly (for example \"12:04\"), \
 and `quote` a phrase of three to twelve words copied word for word from that line.
 
+An item from the transcript says what was decided, learned or agreed in your own words: never a line copied out, small talk or an answer like \"yes\". \
+Fewer items that matter are better than many.
 Write only what was said or written: no advice, opinions or guesses about what people meant, and never a name the transcript doesn't give. \
-A wrong item is worse than a missing one. A section with nothing for it gets no items. Write in the language of the meeting.";
+A wrong item is worse than a missing one. A section with nothing for it gets no items. \
+Write the items in the language the transcript is in, whatever language the template and these instructions are in; the headings stay as the template has them.";
 
-fn notes_schema() -> Value {
+fn notes_schema(lines: usize) -> Value {
     let item = json!({ "type": "object", "additionalProperties": false, "required": ["text", "source", "at", "quote"], "properties": {
         "text": { "type": "string" }, "source": { "type": "string", "enum": ["notes", "transcript"] }, "at": { "type": "string" }, "quote": { "type": "string" } } });
     json!({ "type": "object", "additionalProperties": false, "required": ["sections"], "properties": { "sections": { "type": "array", "maxItems": 8, "items": {
-        "type": "object", "additionalProperties": false, "required": ["heading", "items"], "properties": { "heading": { "type": "string" }, "items": { "type": "array", "maxItems": 6, "items": item } } } } } })
+        "type": "object", "additionalProperties": false, "required": ["heading", "items"], "properties": { "heading": { "type": "string" }, "items": { "type": "array", "maxItems": lines, "items": item } } } } } })
 }
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct NotesDraft { sections: Vec<SectionDraft> }
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct SectionDraft { heading: String, items: Vec<ItemDraft> }
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct ItemDraft { text: String, source: String, at: String, quote: String }
 /// One line of enhanced notes: from the transcript (`at_ms`, the line it quotes) or from the user's own notes.
 #[derive(Debug, Serialize, PartialEq)]
@@ -485,19 +547,22 @@ fn notes_request(template: &Template, notes: &str, transcript: &str) -> String {
     let notes = if notes.trim().is_empty() { "(They didn't write any.)" } else { notes };
     format!("Template \"{}\":\n{}\n\nTheir notes:\n{notes}{marks}\n\nTranscript:\n{transcript}", template.name, sections.join("\n\n"))
 }
-/// Keeps only lines that quote the user's notes or a transcript line, under the template's own headings
-/// in its order, once each.
+/// Keeps only lines that quote the user's notes or a transcript line (and say more than that line does),
+/// under the template's own headings in its order, once each.
 fn ground_notes(turns: &[Turn], notes: &str, template: &Template, draft: NotesDraft) -> Enhanced {
     let mut dropped = 0;
     let written = words(notes);
     let mut sections: Vec<NoteSection> = template.sections.iter().map(|s| NoteSection { heading: s.heading.clone(), lines: Vec::new() }).collect();
     for drafted in draft.sections {
-        let Some(section) = sections.iter_mut().find(|s| s.heading.eq_ignore_ascii_case(drafted.heading.trim())) else { dropped += drafted.items.len(); continue };
+        // A model that read the template as Markdown writes "## Overview".
+        let heading = drafted.heading.trim().trim_start_matches('#').trim();
+        let Some(section) = sections.iter_mut().find(|s| s.heading.eq_ignore_ascii_case(heading)) else { dropped += drafted.items.len(); continue };
         for item in drafted.items {
             let text = item.text.trim().to_string();
             let at_ms = match item.source.as_str() {
                 "notes" if contains(&written, &words(&item.quote)) => Some(None),
-                "transcript" => cited(turns, &Claim { text: String::new(), owner: String::new(), at: item.at.clone(), quote: item.quote.clone() }).map(|t| Some(t.start_ms)),
+                "transcript" => cited(turns, &Claim { text: String::new(), owner: String::new(), at: item.at.clone(), quote: item.quote.clone() })
+                    .filter(|t| !copied(t, &text, &item.quote)).map(|t| Some(t.start_ms)),
                 _ => None,
             };
             match at_ms {
@@ -509,22 +574,40 @@ fn ground_notes(turns: &[Turn], notes: &str, template: &Template, draft: NotesDr
     sections.retain(|s| !s.lines.is_empty());
     Enhanced { sections, dropped, partial: false }
 }
+/// The lines a section of a meeting read in parts ends up with from the transcript, unless it has more parts.
+const MERGED_LINES: usize = 8;
 /// Combines each part's enhanced notes under the template's headings in its order: a line once, and a
-/// point from the user's notes once however many parts quote it.
+/// point from the user's notes once however many parts quote it. Every point from the user's notes
+/// stays; of the transcript's, a section keeps each part's first line (what mattered most there, so the
+/// whole meeting is covered) and then the parts' next ones up to `MERGED_LINES`, in the meeting's order.
 fn merge_notes(template: &Template, answers: Vec<Enhanced>) -> Enhanced {
-    let mut sections: Vec<NoteSection> = template.sections.iter().map(|s| NoteSection { heading: s.heading.clone(), lines: Vec::new() }).collect();
+    // Each line with its place in its part's section.
+    let mut sections: Vec<(String, Vec<(usize, Line)>)> = template.sections.iter().map(|s| (s.heading.clone(), Vec::new())).collect();
     let mut dropped = 0;
     for answer in answers {
         dropped += answer.dropped;
         for drafted in answer.sections {
-            let Some(section) = sections.iter_mut().find(|s| s.heading == drafted.heading) else { continue };
-            for line in drafted.lines {
-                let repeat = section.lines.iter().any(|l| l.text.eq_ignore_ascii_case(&line.text) || (l.at_ms.is_none() && line.at_ms.is_none() && words(&l.quote) == words(&line.quote)));
-                if !repeat { section.lines.push(line); }
+            let Some((_, lines)) = sections.iter_mut().find(|(heading, _)| *heading == drafted.heading) else { continue };
+            for (place, line) in drafted.lines.into_iter().enumerate() {
+                let repeat = lines.iter().any(|(_, l)| l.text.eq_ignore_ascii_case(&line.text) || (l.at_ms.is_none() && line.at_ms.is_none() && words(&l.quote) == words(&line.quote)));
+                if !repeat { lines.push((place, line)); }
             }
         }
     }
-    sections.retain(|s| !s.lines.is_empty());
+    let sections = sections.into_iter().map(|(heading, lines)| {
+        let mut places: Vec<usize> = lines.iter().filter(|(_, l)| l.at_ms.is_some()).map(|(place, _)| *place).collect();
+        places.sort_unstable();
+        // The last place kept: lines further down their part's section are left out.
+        let last = places.get(MERGED_LINES.saturating_sub(1)).copied().unwrap_or(usize::MAX);
+        let mut room = MERGED_LINES.saturating_sub(places.iter().filter(|p| **p < last).count());
+        let lines = lines.into_iter().filter(|(place, line)| {
+            let first = line.at_ms.is_none() || *place == 0 || *place < last;
+            let fits = !first && *place == last && room > 0;
+            if fits { room -= 1; }
+            first || fits
+        }).map(|(_, line)| line).collect();
+        NoteSection { heading, lines }
+    }).filter(|s: &NoteSection| !s.lines.is_empty()).collect();
     Enhanced { sections, dropped, partial: false }
 }
 /// Writes a recorded meeting's notes again under `template`, from the user's notes and the transcript. Writes nothing.
@@ -535,12 +618,16 @@ pub async fn notes_enhance(app: AppHandle, meeting_id: String, template: String)
     let template = crate::templates::all(&root).into_iter().find(|t| t.name == template).ok_or("That template isn’t there any more. Choose another.")?;
     let notes = notes_of(&std::fs::read_to_string(dir.join("meeting.md")).map_err(|e| e.to_string())?);
     let mut provider = Provider::open(&root, &progress(&app, &meeting_id, "suggest")).await?;
-    let parts = provider.parts(&turns, NOTES_INSTRUCTIONS, &notes_request(&template, &notes, ""), NOTES_RESERVE, NOTES_LONG)?;
-    let content = |t: &str| notes_request(&template, &notes, t);
-    let request = Request { system: NOTES_INSTRUCTIONS, content: &content, schema: notes_schema(), reserve: NOTES_RESERVE };
-    let (answered, skipped) = each_part::<NotesDraft>(&mut provider, parts, &request, &progress(&app, &meeting_id, "suggest")).await?;
-    let grounded = answered.into_iter().map(|(part, draft)| ground_notes(&part.turns(&turns), &notes, &template, draft)).collect();
-    Ok(Enhanced { partial: skipped, ..merge_notes(&template, grounded) })
+    enhance(&mut provider, &turns, &notes, &template, &progress(&app, &meeting_id, "suggest")).await
+}
+async fn enhance(provider: &mut Provider, turns: &[Turn], notes: &str, template: &Template, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<Enhanced, String> {
+    let parts = provider.parts(turns, NOTES_INSTRUCTIONS, &notes_request(template, notes, ""), NOTES_RESERVE, NOTES_LONG)?;
+    let content = |t: &str| notes_request(template, notes, t);
+    let (system, _) = in_language(provider, &parts, NOTES_INSTRUCTIONS).await;
+    let request = Request { system: &system, content: &content, schema: notes_schema(share(SECTION_LINES, parts.len(), 2)), reserve: NOTES_RESERVE };
+    let (answered, skipped) = each_part::<NotesDraft>(provider, parts, &request, progress).await?;
+    let grounded = answered.into_iter().map(|(part, draft)| ground_notes(&part.turns(turns), notes, template, draft)).collect();
+    Ok(Enhanced { partial: skipped, ..merge_notes(template, grounded) })
 }
 
 const NAMES_INSTRUCTIONS: &str = "You suggest a meeting's title and who its unnamed speakers are, from its transcript and, when given, \
@@ -558,12 +645,12 @@ saying their name. Never guess from how someone talks or what they talk about; w
 fn names_schema() -> Value {
     json!({ "type": "object", "additionalProperties": false, "required": ["title", "speakers"], "properties": {
         "title": { "type": "string" },
-        "speakers": { "type": "array", "maxItems": 8, "items": { "type": "object", "additionalProperties": false, "required": ["speaker", "name", "at", "quote"],
+        "speakers": { "type": "array", "maxItems": 4, "items": { "type": "object", "additionalProperties": false, "required": ["speaker", "name", "at", "quote"],
             "properties": { "speaker": { "type": "string" }, "name": { "type": "string" }, "at": { "type": "string" }, "quote": { "type": "string" } } } } } })
 }
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct NamesDraft { title: String, speakers: Vec<SpeakerDraft> }
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct SpeakerDraft { speaker: String, name: String, at: String, quote: String }
 /// A suggested name for a voice, and the transcript line that shows it.
 #[derive(Debug, Serialize, PartialEq)]
@@ -572,8 +659,22 @@ pub struct SpeakerName { speaker: String, name: String, at_ms: u64, quote: Strin
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Names { title: String, speakers: Vec<SpeakerName>, dropped: usize }
 
+/// Whether `text` says `name` as a name: capitalized where a sentence doesn't start ("I'm Troy", "thanks, Maya"),
+/// which a word that only opens a sentence ("Wow.", "Dan heb ik…") never is.
+fn named(text: &str, name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase) && text.match_indices(name).any(|(i, _)| {
+        let whole = !text[i + name.len()..].chars().next().is_some_and(char::is_alphanumeric);
+        whole && text[..i].trim_end().chars().next_back().is_some_and(|c| !matches!(c, '.' | '?' | '!' | '…'))
+    })
+}
+/// A title as it's kept: no quotes or closing punctuation, at most 8 words and 60 characters.
+fn titled(title: &str) -> Option<String> {
+    let title = title.trim().trim_matches(['"', '“', '”', '.', ',', ';', ':']).trim();
+    (!title.is_empty() && title.chars().count() <= 60 && title.split_whitespace().count() <= 8).then(|| title.to_string())
+}
 /// Keeps a speaker's name only if the label is one of the transcript's unnamed voices, the cited line is in
-/// the transcript, and the name is said there or is someone invited; "Others" (everyone else together) only
+/// the transcript, and the name is someone invited or is said as a name (`named`) in that line or within a
+/// minute of it, so a voice that only said "Wow." isn't named Wow. "Others" (everyone else together) only
 /// when one other person was invited. One name per voice and one voice per name.
 fn ground_names(turns: &[Turn], invited: &[String], draft: NamesDraft) -> Names {
     let unnamed = |label: &str| label == "Others" || label.strip_prefix("Speaker ").is_some_and(|n| n.parse::<u32>().is_ok());
@@ -582,19 +683,17 @@ fn ground_names(turns: &[Turn], invited: &[String], draft: NamesDraft) -> Names 
     for s in draft.speakers {
         let (label, name) = (s.speaker.trim().to_string(), s.name.trim().to_string());
         let claim = Claim { text: String::new(), owner: String::new(), at: s.at.clone(), quote: s.quote.clone() };
-        let said = turns.iter().any(|t| contains(&words(&t.text), &words(&name)));
+        let said = |cited: &Turn| turns.iter().any(|t| t.start_ms.abs_diff(cited.start_ms) <= 60_000 && named(&t.text, &name));
         let known = invited.iter().any(|i| i.eq_ignore_ascii_case(&name) || i.split_whitespace().next().is_some_and(|f| f.eq_ignore_ascii_case(&name)));
         let fits = unnamed(&label) && turns.iter().any(|t| t.speaker == label) && (label != "Others" || invited.len() == 1);
         match cited(turns, &claim) {
-            Some(turn) if fits && !name.is_empty() && name.chars().count() <= 60 && (said || known)
+            Some(turn) if fits && !name.is_empty() && name.chars().count() <= 60 && (known || said(turn))
                 && !speakers.iter().any(|k| k.speaker == label || k.name.eq_ignore_ascii_case(&name)) =>
                 speakers.push(SpeakerName { speaker: label, name, at_ms: turn.start_ms, quote: s.quote.trim().into() }),
             _ => dropped += 1,
         }
     }
-    let title = draft.title.trim().trim_matches(['"', '“', '”', '.']).trim().to_string();
-    let title = if title.chars().count() <= 60 && title.split_whitespace().count() <= 8 { title } else { String::new() };
-    Names { title, speakers, dropped }
+    Names { title: titled(&draft.title).unwrap_or_default(), speakers, dropped }
 }
 /// Suggests a recorded meeting's title and names for its voices with the chosen model, from its transcript
 /// and the names of the people invited. Writes nothing.
@@ -604,18 +703,22 @@ pub async fn meeting_names(app: AppHandle, meeting_id: String) -> Result<Names, 
     if !spoken(&turns) { return Err("This meeting has no recorded transcript to read names from.".into()); }
     let (metadata, _) = meetings::find(&root, &meeting_id)?;
     let invited: Vec<String> = if metadata.attendees.is_empty() { metadata.participants.clone() } else { metadata.attendees.iter().filter(|a| !a.me).map(|a| a.name.clone()).collect() };
-    let invite = if invited.is_empty() { String::new() } else { format!("Invited: {}\n\n", invited.join(", ")) };
     let mut provider = Provider::open(&root, &progress(&app, &meeting_id, "suggest")).await?;
-    let parts = provider.parts(&turns, NAMES_INSTRUCTIONS, &invite, NAMES_RESERVE, NAMES_LONG)?;
+    names(&mut provider, &turns, &invited, &progress(&app, &meeting_id, "suggest")).await
+}
+async fn names(provider: &mut Provider, turns: &[Turn], invited: &[String], progress: &(dyn Fn(usize, usize) + Sync)) -> Result<Names, String> {
+    let invite = if invited.is_empty() { String::new() } else { format!("Invited: {}\n\n", invited.join(", ")) };
+    let parts = provider.parts(turns, NAMES_INSTRUCTIONS, &invite, NAMES_RESERVE, NAMES_LONG)?;
     let content = |t: &str| format!("{invite}Transcript:\n{t}");
     let request = Request { system: NAMES_INSTRUCTIONS, content: &content, schema: names_schema(), reserve: NAMES_RESERVE };
-    let (answered, _) = each_part::<NamesDraft>(&mut provider, parts, &request, &progress(&app, &meeting_id, "suggest")).await?;
+    let (answered, _) = each_part::<NamesDraft>(provider, parts, &request, progress).await?;
     let drafts: Vec<NamesDraft> = answered.into_iter().map(|(_, draft)| draft).collect();
-    let titles: Vec<String> = drafts.iter().map(|d| d.title.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    let titles: Vec<String> = drafts.iter().filter_map(|d| titled(&d.title)).collect();
+    // A meeting usually says what it's for as it opens: without one title for all its parts, the first part's.
     let first = titles.first().cloned().unwrap_or_default();
-    let title = if titles.len() > 1 { combine(&mut provider, TITLES, &titles, "title", 60).await.unwrap_or(first) } else { first };
+    let title = if titles.len() > 1 { combine(provider, TITLES, &titles, "title", 60).await.and_then(|t| titled(&t)).unwrap_or(first) } else { first };
     // One name per voice across the meeting: every part's names are checked together.
-    Ok(ground_names(&turns, &invited, NamesDraft { title, speakers: drafts.into_iter().flat_map(|d| d.speakers).collect() }))
+    Ok(ground_names(turns, invited, NamesDraft { title, speakers: drafts.into_iter().flat_map(|d| d.speakers).collect() }))
 }
 
 const ASK_INSTRUCTIONS: &str = "You answer a question about a meeting from its transcript, and from nothing else. \
@@ -785,10 +888,50 @@ mod tests {
     }
     #[test]
     fn drops_duplicates_and_empty_text() {
-        let draft = Draft { summary: String::new(), actions: vec![claim("Annual plan", "", "01:05", "annual plan"), claim("annual plan", "", "01:05", "annual plan"), claim(" ", "", "01:05", "annual plan")] };
+        let draft = Draft { summary: String::new(), actions: vec![claim("Switch to the annual plan", "", "01:05", "annual plan"), claim("switch to the annual plan", "", "01:05", "annual plan"), claim(" ", "", "01:05", "annual plan")] };
         let s = ground(&meeting(), &meeting(), draft);
         assert_eq!(s.actions.len(), 1);
         assert_eq!(s.dropped, 2);
+    }
+    #[test]
+    fn a_transcript_line_handed_back_is_not_an_action_item() {
+        let turns = [turn(0, "You", "Yes, exactly."), turn(5_000, "Speaker 1", "So in September you started at the agency. I'll send you the contract tomorrow.")];
+        let draft = Draft { summary: String::new(), actions: vec![
+            claim("Yes, exactly.", "You", "00:00", "Yes, exactly."),
+            claim("Speaker 1: So in September you started at the agency.", "Speaker 1", "00:05", "So in September you started at the agency"),
+            claim("Send the contract tomorrow", "Speaker 1", "00:05", "I'll send you the contract tomorrow"),
+        ] };
+        let s = ground(&turns, &turns, draft);
+        assert_eq!(s.actions.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["Send the contract tomorrow"]);
+        assert_eq!(s.dropped, 2);
+        // A long meeting's parts share what a short one gets, and never less than `least`.
+        assert_eq!((share(10, 1, 2), share(10, 4, 2), share(10, 8, 2), share(6, 2, 2), share(6, 0, 2)), (10, 3, 2, 3, 6));
+        assert_eq!(schema(3)["properties"]["actions"]["maxItems"], 3);
+    }
+    #[test]
+    fn a_long_meetings_notes_keep_each_parts_first_lines() {
+        let template = crate::templates::parse("# Sync\n## Overview\n", "Sync").unwrap();
+        let line = |text: String, at_ms: Option<u64>| Line { text, at_ms, quote: "q".into() };
+        // Five parts of three lines each, and a point from the user's notes in the last.
+        let parts = |n: usize| (0..n).map(|p| Enhanced { dropped: 0, partial: false, sections: vec![NoteSection { heading: "Overview".into(),
+            lines: (0..3).map(|i| line(format!("{p}.{i}"), Some((p * 10 + i) as u64))).chain((p == n - 1).then(|| line("mine".into(), None))).collect() }] }).collect::<Vec<_>>();
+        let texts = |e: Enhanced| e.sections[0].lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
+        // Every part's first line, then second lines while there's room, in the meeting's order; their own point stays.
+        assert_eq!(texts(merge_notes(&template, parts(5))), ["0.0", "0.1", "1.0", "1.1", "2.0", "2.1", "3.0", "4.0", "mine"]);
+        // More parts than lines: each still has its first.
+        assert_eq!(texts(merge_notes(&template, parts(10))).len(), 11);
+        assert_eq!(texts(merge_notes(&template, parts(2))).len(), 7);
+    }
+    #[test]
+    fn a_name_is_a_word_said_as_one() {
+        assert!(named("Ik ben Troy, ik ben 29 jaar oud.", "Troy"));
+        assert!(named("Thanks, Maya. That helps.", "Maya"));
+        // A sentence's first word is capitalized whatever it is, and a longer word isn't the name.
+        assert!(!named("Wow.", "Wow"));
+        assert!(!named("Oké. Dan heb ik alleen die informatie nodig.", "Dan"));
+        assert!(!named("Dat is leuk.", "leuk"));
+        assert!(!named("Met Troyan gesproken.", "Troy"));
+        assert_eq!((titled(" “Pricing review”, "), titled("A title that goes on and on for far too many words"), titled(" . ")), (Some("Pricing review".into()), None, None));
     }
     #[test]
     fn owners_are_never_guessed() {
@@ -824,8 +967,9 @@ mod tests {
                 item("Everyone was excited.", "transcript", "01:05", "everyone was excited"),
                 item("Churn is too high.", "notes", "", "churn is too high"),
             ] },
-            SectionDraft { heading: "Next steps".into(), items: vec![
+            SectionDraft { heading: "## Next steps".into(), items: vec![
                 item("Maya sends the pricing draft by Friday.", "notes", "", "Maya pricing draft Friday"),
+                item("Great, then we go with the annual plan.", "transcript", "01:05", "then we go with the annual plan"),
                 item("Maya sends the pricing draft by Friday.", "transcript", "00:00", "Maya will send the pricing draft"),
             ] },
             SectionDraft { heading: "Risks".into(), items: vec![item("Launch could slip.", "transcript", "01:05", "launch")] },
@@ -837,8 +981,9 @@ mod tests {
             ("Overview", vec![("Pricing: the team went with the annual plan.", Some(65_000)), ("Annual plan or not was the open question.", None)]),
             ("Next steps", vec![("Maya sends the pricing draft by Friday.", None)]),
         ]);
-        // Invented by the model, not in their notes, a repeat, or under a heading the template doesn't have.
-        assert_eq!(e.dropped, 4);
+        // Invented by the model, not in their notes, a transcript line copied out, a repeat, or under a heading
+        // the template doesn't have ("## Next steps" is the template's, written as Markdown).
+        assert_eq!(e.dropped, 5);
         assert_eq!(notes_of("# T\n\n## Summary\nS\n\n## Notes\n- one\n## Heading in notes\n- two\n"), "- one\n## Heading in notes\n- two");
         assert!(notes_request(&template, "  ", "[00:00] You: Hi.").contains("Their notes:\n(They didn't write any.)\n\nTranscript:\n[00:00] You: Hi."));
         assert_eq!(highlighted("- Pilot starts 3 Nov\n- ==SSO is the blocker==, a == b\n- ==  == and ==legal== review"), ["SSO is the blocker", "legal"]);
@@ -864,12 +1009,14 @@ mod tests {
             s("You", "Jordan", "00:00", "Thanks for joining"),
             s("Others", "Maria", "00:04", "I'm Maria from Globex"),
             s("Speaker 4", "Ana", "00:12", "Hi all"),
+            s("Speaker 3", "Hi", "00:12", "Hi all"),
         ] };
         let names = ground_names(&turns, &invited, draft);
         assert_eq!(names.title, "Globex pricing kickoff");
         assert_eq!(names.speakers.iter().map(|n| (n.speaker.as_str(), n.name.as_str(), n.at_ms)).collect::<Vec<_>>(), [("Speaker 1", "Maria Lopez", 4_000), ("Speaker 2", "Sam", 9_000)]);
-        // A guess without its line, a second name for one voice, "You", "Others" with three invited, a voice that isn't there.
-        assert_eq!(names.dropped, 5);
+        // A guess without its line, a second name for one voice, "You", "Others" with three invited, a voice that
+        // isn't there, and a word of the voice's own line taken for its name.
+        assert_eq!(names.dropped, 6);
         // With one other person invited, "Others" can be them; a long title is left out.
         let one = ground_names(&[turn(0, "Others", "Hi, Maria here.")], &["Maria Lopez".into()], NamesDraft { title: "A title that goes on and on for far too many words".into(), speakers: vec![s("Others", "Maria Lopez", "00:00", "Maria here")] });
         assert_eq!((one.title.as_str(), one.speakers.len()), ("", 1));
@@ -882,7 +1029,7 @@ mod tests {
     }
     #[test]
     fn schema_requires_every_field() {
-        let s = schema();
+        let s = schema(ACTIONS);
         assert_eq!(s["properties"]["actions"]["items"]["required"], json!(["text", "owner", "at", "quote"]));
         assert_eq!(s["properties"]["actions"]["items"]["additionalProperties"], json!(false));
         assert_eq!(s["required"], json!(["summary", "actions"]));
@@ -893,7 +1040,7 @@ mod tests {
     fn claude_gets_its_schemas_without_list_limits() {
         assert!(!unbounded(ask_schema()).to_string().contains("maxItems"));
         assert_eq!(unbounded(ask_schema())["properties"]["lines"]["items"]["required"], json!(["at", "quote", "text"]));
-        assert!(schema().to_string().contains("maxItems"));
+        assert!(schema(ACTIONS).to_string().contains("maxItems"));
     }
     #[test]
     fn schemas_use_only_what_the_apple_helper_reads() {
@@ -905,7 +1052,7 @@ mod tests {
             if node["type"] == "object" { assert_eq!(node["required"].as_array().unwrap().len(), node["properties"].as_object().unwrap().len()); }
             for child in object.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values()).chain(node.get("items")) { check(child); }
         }
-        for s in [schema(), notes_schema(), names_schema(), ask_schema()] { check(&s); }
+        for s in [schema(ACTIONS), notes_schema(SECTION_LINES), names_schema(), ask_schema()] { check(&s); }
     }
     fn talk(n: usize) -> Vec<Turn> {
         (0..n).map(|i| turn(i as u64 * 10_000, if i % 2 == 0 { "You" } else { "Others" }, &format!("Line {i} is about the pricing plan and the launch date we settled."))).collect()
@@ -1031,7 +1178,9 @@ mod tests {
         assert_eq!(dropped, 4);
         assert_eq!((at_ms("01:05"), at_ms("1:02:05"), at_ms("soon")), (Some(65_000), Some(3_725_000), None));
     }
-    /// The real Apple Intelligence over a made-up 25-minute meeting, in parts:
+    /// The real Apple Intelligence over a made-up 25-minute meeting, in parts, or over a recorded one
+    /// (`QUIETNOTE_TEST_MEETING=/path/to/its/folder`: suggestions, enhanced notes and names as the app
+    /// drafts them; `QUIETNOTE_TEST_RAW=1` also prints each answer before it's checked):
     /// `QUIETNOTE_AI_HELPER=target/debug/quietnote-ai cargo test apple_live -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -1039,18 +1188,24 @@ mod tests {
         let said = ["We need the pricing page live before the launch on the twelfth.", "Maya, can you send the new pricing draft by Friday?",
             "Sure, I'll send it Friday morning.", "The annual plan stays at forty dollars a month.", "I'll update the landing page once the draft is in.",
             "Legal still has to review the terms, that's the blocker.", "Tom will chase legal this week.", "Okay, and support needs the FAQ updated too."];
-        let turns: Vec<Turn> = (0..150).map(|i| turn(i as u64 * 10_000, if i % 3 == 0 { "You" } else { "Speaker 1" }, said[i % said.len()])).collect();
+        let made_up: Vec<Turn> = (0..150).map(|i| turn(i as u64 * 10_000, if i % 3 == 0 { "You" } else { "Speaker 1" }, said[i % said.len()])).collect();
+        let folder = std::env::var("QUIETNOTE_TEST_MEETING").ok().map(PathBuf::from);
+        let turns = folder.as_ref().map_or(made_up, |f| serde_json::from_slice::<Transcript>(&std::fs::read(f.join("transcript.json")).unwrap()).unwrap().turns);
         tauri::async_runtime::block_on(async {
             let mut provider = Provider::Apple(Box::new(apple::Session::open(|| {}).await.expect("Apple Intelligence")));
             let started = std::time::Instant::now();
-            let parts = provider.parts(&turns, INSTRUCTIONS, "", SUGGEST_RESERVE, SUGGEST_LONG).unwrap();
-            println!("{} parts", parts.len());
-            let request = Request { system: INSTRUCTIONS, content: &|t| t.to_string(), schema: schema(), reserve: SUGGEST_RESERVE };
-            let (answered, skipped) = each_part::<Draft>(&mut provider, parts, &request, &|d, t| println!("part {d} of {t} at {:?}", started.elapsed())).await.unwrap();
-            let grounded: Vec<Suggestions> = answered.into_iter().map(|(part, draft)| ground(&part.turns(&turns), &turns, draft)).collect();
-            let (summaries, merged) = merge_suggestions(grounded);
-            let summary = combine(&mut provider, SUMMARIES, &summaries, "summary", 300).await;
-            println!("suggest: {:?}, skipped {skipped}\nsummary: {summary:?}\nactions: {:#?}\ndropped {}", started.elapsed(), merged.actions, merged.dropped);
+            let part = |d: usize, t: usize| println!("part {d} of {t} at {:?}", started.elapsed());
+            let suggested = suggest(&mut provider, &turns, &part).await.unwrap();
+            println!("suggest: {:?}\n{suggested:#?}", started.elapsed());
+            if let Some(folder) = &folder {
+                let started = std::time::Instant::now();
+                let notes = notes_of(&std::fs::read_to_string(folder.join("meeting.md")).unwrap());
+                let template = crate::templates::all(Path::new("/nonexistent")).into_iter().next().unwrap();
+                println!("enhance: {:#?}\n{:?}", enhance(&mut provider, &turns, &notes, &template, &part).await, started.elapsed());
+                let started = std::time::Instant::now();
+                println!("names: {:#?}\n{:?}", names(&mut provider, &turns, &[], &part).await, started.elapsed());
+                return;
+            }
             let started = std::time::Instant::now();
             let ask = "Question: Who is chasing legal?\n\nTranscript:\n";
             let budget = provider.budget(ASK_INSTRUCTIONS, ask, ASK_RESERVE, ASK_LONG).unwrap().unwrap();

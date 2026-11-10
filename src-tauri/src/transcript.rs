@@ -50,6 +50,9 @@ impl Turn {
         cleanup::render(&self.text, &cleanup::merged(self.removed.iter().chain(&self.hidden).copied().collect()), &self.breaks)
     }
 }
+/// The version new transcripts are saved with. 2: voices heard only for a moment are no longer told apart
+/// (`speakers::settle`); an earlier one is repaired once, at launch, by `settle_voices`.
+pub const VERSION: u32 = 2;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Transcript {
@@ -178,6 +181,42 @@ pub fn clock(ms: u64) -> String {
     let s = ms / 1000;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
 }
+/// A voice that said fewer words than this in all (about 15 seconds of talking), and under a quarter of
+/// what the others said, was only heard for a moment.
+const FEW_WORDS: usize = 40;
+/// Repairs a transcript saved before `VERSION` 2, where a one-word reply could be a voice of its own (ten
+/// "speakers" on a two-person call): each turn of a "Speaker N" who said only a few words goes to the
+/// lasting voice speaking nearest it, as `speakers::settle` now does from the audio. A voice the user named
+/// is never touched, and the voice that said most always stays. One unnamed voice left on its own is
+/// "Others", as when one voice is found; several keep their numbers, so an action item owned by
+/// "Speaker 3" still is. Only labels change, never a word. Returns whether any did.
+pub fn settle_voices(turns: &mut [Turn]) -> bool {
+    let unnamed = |speaker: &str| speaker.strip_prefix("Speaker ").is_some_and(|n| n.parse::<u32>().is_ok());
+    let mut said: Vec<(String, usize)> = Vec::new();
+    for turn in turns.iter().filter(|t| t.speaker != "You" && t.speaker != "Others") {
+        let words = turn.text.split_whitespace().count();
+        match said.iter_mut().find(|(speaker, _)| *speaker == turn.speaker) { Some((_, total)) => *total += words, None => said.push((turn.speaker.clone(), words)) }
+    }
+    let (all, most) = (said.iter().map(|(_, words)| words).sum::<usize>(), said.iter().map(|(_, words)| *words).max().unwrap_or(0));
+    let passing: Vec<&str> = said.iter().filter(|(speaker, words)| unnamed(speaker) && *words < FEW_WORDS && words * 4 < all && *words < most).map(|(speaker, _)| speaker.as_str()).collect();
+    if passing.is_empty() { return false; }
+    let lasting: Vec<(u64, u64, String)> = turns.iter().filter(|t| said.iter().any(|(s, _)| *s == t.speaker) && !passing.contains(&t.speaker.as_str()))
+        .map(|t| (t.start_ms, t.end_ms, t.speaker.clone())).collect();
+    let voices: Vec<&str> = said.iter().map(|(speaker, _)| speaker.as_str()).filter(|s| !passing.contains(s)).collect();
+    let label = |speaker: &str| match voices.as_slice() {
+        [only] if unnamed(only) => "Others".to_string(),
+        _ => speaker.to_string(),
+    };
+    let labels: Vec<Option<String>> = turns.iter().map(|turn| {
+        if turn.speaker == "You" || turn.speaker == "Others" { return None; }
+        let voice = if passing.contains(&turn.speaker.as_str()) {
+            lasting.iter().min_by_key(|(start, end, _)| start.saturating_sub(turn.end_ms).max(turn.start_ms.saturating_sub(*end))).map(|(_, _, speaker)| speaker.as_str())
+        } else { Some(turn.speaker.as_str()) };
+        Some(voice.map_or("Others".to_string(), label))
+    }).collect();
+    for (turn, label) in turns.iter_mut().zip(labels) { if let Some(label) = label { turn.speaker = label; } }
+    true
+}
 /// `transcript.md`: cleaned text when `clean` is set, otherwise verbatim. Turns that were only
 /// filler disappear from the cleaned version.
 pub fn markdown(transcript: &Transcript, clean: bool) -> String {
@@ -194,6 +233,33 @@ mod tests {
     use super::*;
     fn piece(start: u64, end: u64, text: &str) -> Piece { Piece { start_ms: start, end_ms: end, text: text.into(), ..Default::default() } }
     fn transcript(turns: Vec<Turn>) -> Transcript { Transcript { version: 1, model: "test".into(), turns, echo: vec![] } }
+    #[test]
+    fn an_earlier_transcripts_passing_voices_join_the_lasting_ones() {
+        let turn = |start_ms: u64, speaker: &str, text: &str| Turn { start_ms, end_ms: start_ms + 2_000, speaker: speaker.into(), text: text.into(), removed: vec![], breaks: vec![], hidden: vec![] };
+        let long = "word ".repeat(60);
+        let speakers = |turns: &[Turn]| turns.iter().map(|t| t.speaker.clone()).collect::<Vec<_>>();
+        // A two-person call that came out as one voice and its own one-word replies: the other side is "Others".
+        let mut call = vec![turn(0, "You", "Hi."), turn(3_000, "Speaker 1", &long), turn(6_000, "Speaker 2", "Nee."), turn(9_000, "You", "Right."), turn(12_000, "Speaker 3", "Wow."), turn(15_000, "Others", "Mhm.")];
+        assert!(settle_voices(&mut call));
+        assert_eq!(speakers(&call), ["You", "Others", "Others", "You", "Others", "Others"]);
+        assert_eq!(call[2].text, "Nee.");
+        // Three lasting voices, one of them named by the user: a passing voice joins the nearest, and the others keep their numbers.
+        let mut three = vec![turn(0, "Speaker 1", "Ja."), turn(3_000, "Speaker 2", &long), turn(6_000, "Speaker 3", "Juist."), turn(60_000, "Maria", &long), turn(63_000, "Speaker 4", "Oké."), turn(120_000, "Speaker 5", &long)];
+        assert!(settle_voices(&mut three));
+        assert_eq!(speakers(&three), ["Speaker 2", "Speaker 2", "Speaker 2", "Maria", "Maria", "Speaker 5"]);
+        // One voice the user named keeps its name; voices that all talked stay as they are.
+        let mut named = vec![turn(0, "Troy", &long), turn(3_000, "Speaker 2", "Ja.")];
+        assert!(settle_voices(&mut named));
+        assert_eq!(speakers(&named), ["Troy", "Troy"]);
+        // Voices that each said little: the one that said most stays, so the call isn't one voice.
+        let few = "word ".repeat(39);
+        let mut short = vec![turn(0, "Speaker 1", &few), turn(3_000, "Speaker 2", &few), turn(6_000, "Speaker 3", &few), turn(9_000, "Speaker 4", &few), turn(12_000, "Speaker 5", "One two three.")];
+        assert!(settle_voices(&mut short));
+        assert_eq!(speakers(&short), ["Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4", "Speaker 4"]);
+        let mut fine = vec![turn(0, "Speaker 1", &long), turn(3_000, "Speaker 2", &long), turn(6_000, "You", "Ok.")];
+        assert!(!settle_voices(&mut fine));
+        assert_eq!(speakers(&fine), ["Speaker 1", "Speaker 2", "You"]);
+    }
     #[test]
     fn merges_tracks_into_turns_and_drops_echo() {
         let mic = vec![

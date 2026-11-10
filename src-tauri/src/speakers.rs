@@ -2,8 +2,9 @@
 //! Stop it's split by voice on this Mac: pyannote segmentation finds where each voice speaks, speaker
 //! embeddings (3D-Speaker ERes2Net) and clustering say which stretches are the same voice (sherpa-onnx).
 //! Each of the others' sentences then takes the voice it overlaps most: "Speaker 1", "Speaker 2"… in
-//! the order they first speak. With only one voice, the others stay "Others". Nothing here identifies
-//! anyone; it only groups by sound.
+//! the order they first speak. A voice heard only for a moment ("Yeah.", "Wow.") is too little sound to
+//! tell from the others, so it joins the voice speaking nearest it (`settle`). With only one voice, the
+//! others stay "Others". Nothing here identifies anyone; it only groups by sound.
 use crate::transcribe::{locate, verified};
 use crate::transcript::Piece;
 use sherpa_onnx::{FastClusteringConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig, OfflineSpeakerSegmentationModelConfig, OfflineSpeakerSegmentationPyannoteModelConfig, SpeakerEmbeddingExtractorConfig};
@@ -25,6 +26,10 @@ pub(crate) const THRESHOLD: f32 = 1.0;
 /// How far the segmentation's 10-second window moves each step, as a share of it. Half a window
 /// grouped voices as well as smaller steps on the test call, about 2 minutes per hour of audio (an M-series Mac).
 pub(crate) const SHIFT: f32 = 0.5;
+/// A voice is told apart only if it's heard this long in all, or for a quarter of everything said. The
+/// clustering gives a one-word reply its own voice (a second of sound makes a poor embedding): a
+/// 31-minute call between two people came out as one voice and nine others of a word or two each.
+const HEARD_MS: u64 = 15_000;
 /// A sentence that overlaps no voice (Whisper's timing can fall just outside one) takes the nearest
 /// within this many ms; further away, it stays with "Others".
 const NEAR_MS: u64 = 1000;
@@ -42,7 +47,27 @@ pub fn voices(app: &AppHandle, audio: &[f32]) -> Result<Voices, String> {
     let (segmentation, embedding) = models(app)?;
     split(&segmentation, &embedding, audio)
 }
-pub(crate) fn split(segmentation: &Path, embedding: &Path, audio: &[f32]) -> Result<Voices, String> { tuned(segmentation, embedding, audio, THRESHOLD, SHIFT) }
+pub(crate) fn split(segmentation: &Path, embedding: &Path, audio: &[f32]) -> Result<Voices, String> { tuned(segmentation, embedding, audio, THRESHOLD, SHIFT).map(settle) }
+/// How long each voice is heard in all, in ms.
+fn heard(voices: &Voices) -> Vec<u64> {
+    let mut heard = vec![0; voices.iter().map(|v| v.2 + 1).max().unwrap_or(0)];
+    for &(start, end, voice) in voices { heard[voice] += end.saturating_sub(start); }
+    heard
+}
+/// Gives each stretch of a voice heard too little to tell apart (`HEARD_MS`) to the lasting voice speaking
+/// nearest it, and numbers the voices again in the order they first speak. The voice heard most always stays.
+pub(crate) fn settle(voices: Voices) -> Voices {
+    let heard = heard(&voices);
+    let (all, most) = (heard.iter().sum::<u64>(), heard.iter().copied().max().unwrap_or(0));
+    let lasting = |voice: usize| heard[voice] >= HEARD_MS || heard[voice] * 4 >= all || heard[voice] == most;
+    let kept: Voices = voices.iter().copied().filter(|v| lasting(v.2)).collect();
+    let mut order: Vec<usize> = Vec::new();
+    voices.into_iter().map(|(start, end, voice)| {
+        let voice = if lasting(voice) { voice } else { kept.iter().min_by_key(|(s, e, _)| s.saturating_sub(end).max(start.saturating_sub(*e))).map_or(voice, |v| v.2) };
+        (start, end, order.iter().position(|v| *v == voice).unwrap_or_else(|| { order.push(voice); order.len() - 1 }))
+    }).collect()
+}
+/// The voices as the clustering has them, before `settle`.
 pub(crate) fn tuned(segmentation: &Path, embedding: &Path, audio: &[f32], threshold: f32, shift: f32) -> Result<Voices, String> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as i32;
     let path = |p: &Path| Some(p.to_string_lossy().into_owned());
@@ -121,6 +146,21 @@ mod tests {
         assert!(alone.iter().all(|p| p.speaker.is_none()));
         assert_eq!(numbered(["You", "Speaker 2", "Others", "Speaker 10", "Maria"].map(String::from).into_iter()), 10);
     }
+    #[test]
+    fn a_voice_heard_for_a_moment_joins_the_one_speaking_nearest() {
+        // Two people talking, and three one-word replies the clustering gave voices of their own.
+        let voices: Voices = vec![(0, 20_000, 0), (20_500, 21_000, 1), (21_200, 45_000, 2), (45_100, 45_600, 3), (46_000, 60_000, 0), (60_100, 60_400, 1), (61_000, 70_000, 2)];
+        assert_eq!(settle(voices), [(0, 20_000, 0), (20_500, 21_000, 1), (21_200, 45_000, 1), (45_100, 45_600, 1), (46_000, 60_000, 0), (60_100, 60_400, 0), (61_000, 70_000, 1)]);
+        // One person and their own stray words: one voice, so the others stay "Others".
+        let alone = settle(vec![(0, 60_000, 0), (61_000, 61_400, 1), (62_000, 90_000, 0), (90_500, 91_000, 2)]);
+        assert!(alone.iter().all(|v| v.2 == 0));
+        let mut pieces = vec![piece(100, 59_000), piece(61_000, 61_400)];
+        assert_eq!(label(&mut pieces, &alone, 1), 0);
+        // A short recording: two voices of a few seconds each are both a fair share of it, and stay.
+        let short: Voices = vec![(0, 4_000, 0), (4_500, 9_000, 1), (9_200, 9_600, 2)];
+        assert_eq!(settle(short), [(0, 4_000, 0), (4_500, 9_000, 1), (9_200, 9_600, 1)]);
+        assert!(settle(Vec::new()).is_empty());
+    }
     /// Splits a recording's call audio by voice and prints who spoke when, with the bundled models:
     /// `QUIETNOTE_TEST_AUDIO=/path/to/audio cargo test --release splits_voices -- --ignored --nocapture`
     #[test]
@@ -131,8 +171,10 @@ mod tests {
         let call = crate::transcribe::samples(&audio.join("system.wav")).unwrap();
         let started = std::time::Instant::now();
         let setting = |name: &str, fallback: f32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback);
-        let voices = tuned(&models.join(SEGMENTATION), &models.join(EMBEDDING), &call, setting("QUIETNOTE_THRESHOLD", THRESHOLD), setting("QUIETNOTE_SHIFT", SHIFT)).unwrap();
-        println!("{:.0}s of call audio in {:?}: {} voices", call.len() as f64 / 16_000.0, started.elapsed(), voices.iter().map(|v| v.2 + 1).max().unwrap_or(0));
+        let found = tuned(&models.join(SEGMENTATION), &models.join(EMBEDDING), &call, setting("QUIETNOTE_THRESHOLD", THRESHOLD), setting("QUIETNOTE_SHIFT", SHIFT)).unwrap();
+        println!("{:.0}s of call audio in {:?}: voices heard for {:?} s", call.len() as f64 / 16_000.0, started.elapsed(), heard(&found).iter().map(|ms| ms / 1000).collect::<Vec<_>>());
+        let voices = settle(found);
+        println!("{} voices told apart, heard for {:?} s", heard(&voices).len(), heard(&voices).iter().map(|ms| ms / 1000).collect::<Vec<_>>());
         for (start, end, voice) in &voices { println!("{:>7.1}–{:>7.1}s  voice {voice}", *start as f64 / 1000.0, *end as f64 / 1000.0); }
         if std::env::var("QUIETNOTE_TEST_TRANSCRIBE").is_ok() {
             use crate::transcribe::{MODEL, VAD};

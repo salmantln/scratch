@@ -476,20 +476,27 @@ pub fn stop(app: &AppHandle, reason: Option<String>) -> Result<Metadata, String>
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let finished: Result<(), String> = Ok(());
     tray::recording_tick(app, None);
+    // The session is gone by now, so the window and tray hear of it however the rest goes.
+    let stopped = finish(app, &session.meeting_id, duration, reason, finished.err());
+    publish(app);
+    stopped
+}
+fn finish(app: &AppHandle, id: &str, duration: u64, reason: Option<String>, incomplete: Option<String>) -> Result<Metadata, String> {
     let root = meetings::root(app)?;
     let metadata = {
         let _files = meetings::files();
-        let (mut metadata, dir) = meetings::find(&root, &session.meeting_id)?;
+        let (mut metadata, dir) = meetings::find(&root, id)?;
         metadata.status = "processing".into();
         metadata.capture_ended_at = Some(now());
         metadata.duration = duration;
         meetings::write_metadata(&dir, &metadata)?;
         metadata
     };
-    enqueue(app, &metadata.id);
-    let problem = [reason, finished.err().map(|e| format!("The end of the recording may be incomplete. {e}"))].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
+    let queue_error = enqueue(app, &metadata.id).err();
+    // If the failure can't be written either (a full disk), the meeting is still reported, with the problem.
+    let metadata = match &queue_error { Some(e) => record_failure(&root, &metadata.id, &format!("Transcription couldn’t start. {e}")).unwrap_or(metadata), None => metadata };
+    let problem = [reason, incomplete.map(|e| format!("The end of the recording may be incomplete. {e}")), queue_error.map(|e| format!("Transcription couldn’t start. The audio is saved; open the meeting to retry. {e}"))].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
     changed(app, &metadata, None, problem);
-    publish(app);
     Ok(metadata)
 }
 
@@ -591,16 +598,26 @@ fn spawn_ticker(app: AppHandle, id: String) {
     });
 }
 
-fn enqueue(app: &AppHandle, id: &str) {
-    let capture = app.state::<Capture>();
-    let Ok(mut jobs) = capture.jobs.lock() else { return };
+fn queue_job(jobs: &mut Jobs, id: &str, start: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     if !jobs.queue.iter().any(|q| q == id) { jobs.queue.push_back(id.into()); }
     if !jobs.worker {
+        if let Err(e) = start() {
+            jobs.queue.retain(|q| q != id);
+            return Err(e);
+        }
         jobs.worker = true;
-        let app = app.clone();
-        std::thread::Builder::new().name("quietnote-transcribe".into()).spawn(move || work(app)).ok();
     }
+    Ok(())
+}
+fn enqueue(app: &AppHandle, id: &str) -> Result<(), String> {
+    let capture = app.state::<Capture>();
+    let mut jobs = capture.jobs.lock().map_err(|e| e.to_string())?;
+    queue_job(&mut jobs, id, || {
+        let app = app.clone();
+        std::thread::Builder::new().name("quietnote-transcribe".into()).spawn(move || work(app)).map(|_| ()).map_err(|e| format!("Couldn’t start the transcription worker: {e}"))
+    })?;
     capture.wake.notify_one();
+    Ok(())
 }
 fn work(app: AppHandle) {
     let capture = app.state::<Capture>();
@@ -730,7 +747,7 @@ fn process(app: &AppHandle, id: &str) -> Result<Option<(Metadata, String)>, Stri
         separate(app, &root, id, metadata.resume, system, earlier + 1)
     } else { system };
     let (turns, echo) = transcript::merge(mic, system);
-    let mut transcript = Transcript { version: 1, model: model_name().into(), turns, echo };
+    let mut transcript = Transcript { version: transcript::VERSION, model: model_name().into(), turns, echo };
     if let (Some(resume), Some(before)) = (metadata.resume, before) { transcript = transcript::append(before, transcript, resume.at_ms); }
     // The earlier part too, in case the preferences changed since.
     transcript::hide(&mut transcript.turns, &hidden(&root));
@@ -855,12 +872,27 @@ pub fn recover(app: &AppHandle) {
     let Ok(root) = meetings::root(app) else { return };
     let _ = recover_archive(&root, |id| enqueue(app, id));
 }
-fn recover_archive(root: &Path, mut queue: impl FnMut(&str)) -> Result<(), String> {
+/// Once per transcript saved before `transcript::VERSION`: voices heard only for a moment join the voice
+/// speaking nearest them (`transcript::settle_voices`), and the transcript is saved at this version, so
+/// it isn't looked at again. A transcript that can't be read or written is left as it is.
+fn settle_saved(root: &Path, dir: &Path) {
+    let path = dir.join("transcript.json");
+    let Some(mut saved) = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Transcript>(&bytes).ok()) else { return };
+    if saved.version >= transcript::VERSION { return; }
+    let settled = transcript::settle_voices(&mut saved.turns);
+    saved.version = transcript::VERSION;
+    let Ok(json) = serde_json::to_vec_pretty(&saved) else { return };
+    if meetings::atomic_write(&path, &json).is_ok() && settled {
+        let _ = meetings::atomic_write(&dir.join("transcript.md"), transcript::markdown(&saved, meetings::preference(root, "cleanTranscript", true)).as_bytes());
+    }
+}
+fn recover_archive(root: &Path, mut queue: impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
     let _files = meetings::files();
     for (mut metadata, dir) in meetings::read_metadata(root)? {
         let audio = dir.join(AUDIO);
         // Packing or unpacking cut short.
         packed::tidy(&audio);
+        settle_saved(root, &dir);
         if metadata.status != "recording" && metadata.status != "processing" { continue; }
         let recovered = TRACKS.iter().filter_map(|t| repair(&sealed::path(&audio, t)?).ok()).max().filter(|d| !d.is_zero());
         let Some(duration) = recovered.filter(|_| SUPPORTED && metadata.audio_path.is_some()) else {
@@ -889,7 +921,11 @@ fn recover_archive(root: &Path, mut queue: impl FnMut(&str)) -> Result<(), Strin
             continue;
         }
         meetings::write_metadata(&dir, &metadata)?;
-        queue(&metadata.id);
+        if let Err(e) = queue(&metadata.id) {
+            metadata.status = "error".into();
+            metadata.error = Some(format!("Transcription couldn’t start. {e}"));
+            meetings::write_metadata(&dir, &metadata)?;
+        }
     }
     Ok(())
 }
@@ -973,7 +1009,12 @@ pub async fn transcribe_meeting(app: AppHandle, meeting_id: String) -> Result<Me
             meetings::write_metadata(&dir, &metadata)?;
             metadata
         };
-        enqueue(&app, &meeting_id);
+        if let Err(e) = enqueue(&app, &meeting_id) {
+            let failed = record_failure(&root, &meeting_id, &format!("Transcription couldn’t start. {e}"))?;
+            changed(&app, &failed, None, Some("Transcription couldn’t start. The audio is saved; open the meeting to retry.".into()));
+            publish(&app);
+            return Ok(failed);
+        }
         changed(&app, &metadata, None, None);
         publish(&app);
         Ok(metadata)
@@ -1183,6 +1224,34 @@ mod tests {
         dir
     }
     #[test]
+    fn an_earlier_transcript_is_settled_once() {
+        // QUIETNOTE_TEST_REPAIR=/a/folder/with/transcript.json repairs that copy and prints who speaks in it.
+        let given = std::env::var("QUIETNOTE_TEST_REPAIR").ok().map(std::path::PathBuf::from);
+        let dir = given.clone().unwrap_or_else(|| {
+            let dir = std::env::temp_dir().join(format!("quietnote-settle-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let turn = |start_ms: u64, speaker: &str, text: &str| transcript::Turn { start_ms, end_ms: start_ms + 2000, speaker: speaker.into(), text: text.into(), removed: vec![], breaks: vec![], hidden: vec![] };
+            let saved = Transcript { version: 1, model: "test".into(), turns: vec![turn(0, "Speaker 1", &"word ".repeat(60)), turn(3000, "Speaker 2", "Nee.")], echo: vec![] };
+            std::fs::write(dir.join("transcript.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+            dir
+        });
+        let read = || serde_json::from_slice::<Transcript>(&std::fs::read(dir.join("transcript.json")).unwrap()).unwrap();
+        settle_saved(&dir, &dir);
+        let settled = read();
+        let mut speakers: Vec<&str> = settled.turns.iter().map(|t| t.speaker.as_str()).collect();
+        speakers.dedup();
+        if given.is_some() { speakers.sort_unstable(); speakers.dedup(); println!("{speakers:?}"); return; }
+        assert_eq!((settled.version, speakers), (transcript::VERSION, vec!["Others"]));
+        assert!(std::fs::read_to_string(dir.join("transcript.md")).unwrap().contains("Others"));
+        // At this version it isn't touched again, whatever it holds.
+        let mut again = read();
+        again.turns[1].speaker = "Speaker 9".into();
+        std::fs::write(dir.join("transcript.json"), serde_json::to_vec(&again).unwrap()).unwrap();
+        settle_saved(&dir, &dir);
+        assert_eq!(read().turns[1].speaker, "Speaker 9");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
     fn repairs_an_unfinalized_wav() {
         let path = std::env::temp_dir().join(format!("quietnote-wav-{}.wav", std::process::id()));
         let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
@@ -1229,7 +1298,7 @@ mod tests {
         metadata["resume"] = serde_json::json!({ "atMs": 60_000, "sample": 16_000 });
         std::fs::write(resumed.join("metadata.json"), metadata.to_string()).unwrap();
         let mut queued = Vec::new();
-        recover_archive(&root, |id| queued.push(id.to_string())).unwrap();
+        recover_archive(&root, |id| { queued.push(id.to_string()); Ok(()) }).unwrap();
         queued.sort();
         assert_eq!(queued, vec!["crashed", "crashed-once", "crashed-resumed", "stopped-by-quit"]);
         let resumed = meetings::find(&root, "crashed-resumed").unwrap().0;
@@ -1266,10 +1335,29 @@ mod tests {
         let root = archive("recover-sealed");
         encrypted_meeting(&root, "crashed", "recording", &Arc::new(sealed::Key::new(&[8; 32])));
         let mut queued = Vec::new();
-        recover_archive(&root, |id| queued.push(id.to_string())).unwrap();
+        recover_archive(&root, |id| { queued.push(id.to_string()); Ok(()) }).unwrap();
         assert_eq!(queued, vec!["crashed"]);
         let crashed = meetings::find(&root, "crashed").unwrap().0;
         assert_eq!((crashed.status.as_str(), crashed.duration, crashed.interrupted), ("processing", 2, true));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn failed_worker_start_can_be_retried() {
+        let mut jobs = Jobs::default();
+        assert!(queue_job(&mut jobs, "meeting", || Err("thread unavailable".into())).is_err());
+        assert!(!jobs.worker && jobs.queue.is_empty());
+        queue_job(&mut jobs, "meeting", || Ok(())).unwrap();
+        assert!(jobs.worker && jobs.queue.front().is_some_and(|id| id == "meeting"));
+    }
+    #[test]
+    fn failed_recovery_worker_keeps_audio_and_marks_meeting_retryable() {
+        let root = archive("recover-worker-failure");
+        meeting(&root, "stopped", "processing", true);
+        recover_archive(&root, |_| Err("thread unavailable".into())).unwrap();
+        let metadata = meetings::find(&root, "stopped").unwrap().0;
+        assert_eq!(metadata.status, "error");
+        assert!(metadata.error.as_deref().is_some_and(|e| e.contains("thread unavailable")));
+        assert!(root.join("Acme/stopped/audio/mic.wav").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -1287,7 +1375,7 @@ mod tests {
         assert_eq!(hound::WavReader::open(folder.join("packed mic.wav")).unwrap().duration(), 32_000);
         // Left over from packing cut short, cleared at launch.
         std::fs::write(audio.join("system.qno.part"), b"QNO1").unwrap();
-        recover_archive(&root, |_| {}).unwrap();
+        recover_archive(&root, |_| Ok(())).unwrap();
         assert!(!audio.join("system.qno.part").exists() && audio.join("mic.qno").exists());
         unpack(&audio).unwrap();
         assert!(audio.join("mic.wav").exists() && !audio.join("mic.qno").exists());

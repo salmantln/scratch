@@ -1,7 +1,8 @@
 //! The live transcript (macOS): while a meeting records, its speech is transcribed on this Mac a few
-//! seconds after it's said and shown as a draft. Whisper starts it and settles the language; an
-//! English meeting then switches to Parakeet (`parakeet`), which is fast enough to follow every second
-//! and to show the sentence still being spoken. The full pass after Stop (`capture::process`) makes
+//! seconds after it's said and shown as a draft. Whisper detects each longer chunk's language, and a
+//! short one ("Oké.") takes the last longer one's; an
+//! explicitly English-only recording can use Parakeet (`parakeet`) for faster words and the sentence
+//! still being spoken. The full pass after Stop (`capture::process`) makes
 //! the transcript that's kept; nothing here is written to disk.
 use crate::capture::{self, LiveText};
 use crate::parakeet::Parakeet;
@@ -41,6 +42,8 @@ fn ready(speech: &[(u64, u64)], buffered: u64, all: bool) -> (Vec<(u64, u64)>, u
 struct Track { audio: Vec<f32>, start_ms: u64, pieces: Vec<Piece>, speaking: Vec<Piece> }
 /// What transcribes the draft.
 enum Words { Whisper(Engine), Parakeet(Parakeet) }
+/// A chunk shorter than this is a poor guide to its language.
+const TELLS_LANGUAGE_MS: u64 = 4_000;
 struct Follower { detector: Detector, words: Words, tracks: [Track; 2], language: Option<&'static str> }
 impl Follower {
     /// Transcribes what's ready on each track; `true` when there's new text.
@@ -57,9 +60,10 @@ impl Follower {
             for chunk in chunks {
                 let pieces = match &mut self.words {
                     Words::Whisper(engine) => {
-                        // Short chunks ("Okay.") are a poor guide to the language, so it's settled on a longer one.
-                        if self.language.is_none() && chunk.1 - chunk.0 >= 4_000 { self.language = engine.language(&track.audio, chunk); }
-                        engine.pieces(&track.audio, chunk, &speech, self.language.unwrap_or("auto"))?
+                        let long = chunk.1 - chunk.0 >= TELLS_LANGUAGE_MS;
+                        let pieces = engine.pieces(&track.audio, chunk, &speech, if long { "auto" } else { self.language.unwrap_or("auto") })?;
+                        if long { self.language = engine.spoken().or(self.language); }
+                        pieces
                     }
                     Words::Parakeet(parakeet) => parakeet.pieces(&track.audio, chunk, &speech),
                 };
@@ -82,8 +86,6 @@ impl Follower {
         }
         Ok(changed)
     }
-    /// An English meeting switches to Parakeet once Whisper has settled the language, freeing Whisper's memory.
-    fn wants_parakeet(&self) -> bool { self.language == Some("en") && matches!(self.words, Words::Whisper(_)) }
     fn tick(&self) -> Duration { if matches!(self.words, Words::Parakeet(_)) { PARAKEET_TICK } else { TICK } }
     /// What's been said on each track, finished and still being said.
     fn said(&self) -> [Vec<Piece>; 2] { self.tracks.each_ref().map(|t| t.pieces.iter().chain(&t.speaking).cloned().collect()) }
@@ -109,13 +111,17 @@ pub fn spawn(app: AppHandle, id: String, health: Arc<Health>, start_ms: u64) {
 }
 fn follow(app: &AppHandle, id: &str, health: &Health, start_ms: u64) -> Result<(), String> {
     // Loading checks the model file and takes a few seconds; the recording has already started.
-    let (detector, engine) = (Detector::load(app)?, Engine::load(app)?);
+    let detector = Detector::load(app)?;
+    let root = crate::meetings::root(app)?;
+    let words = if crate::meetings::preference(&root, "fastEnglishLiveTranscript", false) {
+        match Parakeet::load(app) { Ok(parakeet) => Words::Parakeet(parakeet), Err(e) => { eprintln!("QuietNote: the live transcript stays with Whisper: {e}"); Words::Whisper(Engine::load(app)?) } }
+    } else { Words::Whisper(Engine::load(app)?) };
     if capture::following(app, id).is_none() { return Ok(()); }
     capture::set_live_text(app, id, LiveText::On);
     let track = || Track { start_ms, ..Default::default() };
-    let mut follower = Follower { detector, words: Words::Whisper(engine), tracks: [track(), track()], language: None };
-    let (mut flushed, mut tried) = (false, false);
-    let hidden = crate::meetings::root(app).map(|root| capture::hidden(&root)).unwrap_or_default();
+    let mut follower = Follower { detector, words, tracks: [track(), track()], language: None };
+    let mut flushed = false;
+    let hidden = capture::hidden(&root);
     loop {
         std::thread::sleep(follower.tick());
         // Ends with the recording; the full pass takes over from here.
@@ -128,11 +134,6 @@ fn follow(app: &AppHandle, id: &str, health: &Health, start_ms: u64) -> Result<(
             let (mut turns, _) = transcript::merge(mic, system);
             transcript::hide(&mut turns, &hidden);
             capture::set_draft(app, id, &turns);
-        }
-        // Once only: without the Parakeet model (or if it fails to load), Whisper carries on.
-        if follower.wants_parakeet() && !tried {
-            tried = true;
-            match Parakeet::load(app) { Ok(parakeet) => follower.words = Words::Parakeet(parakeet), Err(e) => eprintln!("QuietNote: the live transcript stays with Whisper: {e}") }
         }
     }
 }
@@ -158,7 +159,7 @@ mod tests {
     }
     /// Plays a recording folder (mic.wav and system.wav) through the live transcript a step at a time, as
     /// while recording, and reports how long each step takes and how much text it made. With
-    /// QUIETNOTE_TEST_PARAKEET=1 an English recording switches to Parakeet as the app does:
+    /// QUIETNOTE_TEST_PARAKEET=1 an English recording uses Parakeet as the opt-in setting does:
     /// `QUIETNOTE_TEST_AUDIO=/path/to/audio cargo test --release follows_a_recording -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -167,13 +168,14 @@ mod tests {
         let audio = std::path::PathBuf::from(std::env::var("QUIETNOTE_TEST_AUDIO").expect("QUIETNOTE_TEST_AUDIO"));
         let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/models");
         let loading = std::time::Instant::now();
-        let (detector, engine) = (Detector::open(&models.join(VAD)).unwrap(), Engine::open(&models.join(MODEL)).unwrap());
+        let detector = Detector::open(&models.join(VAD)).unwrap();
         println!("model loaded in {:?}", loading.elapsed());
         let tracks = crate::sealed::TRACKS.map(|t| crate::sealed::path(&audio, t).and_then(|p| samples(&p).ok()).unwrap_or_default());
         let length = tracks.iter().map(Vec::len).max().unwrap_or(0);
-        let mut follower = Follower { detector, words: Words::Whisper(engine), tracks: Default::default(), language: None };
         let parakeet = std::env::var("QUIETNOTE_TEST_PARAKEET").is_ok();
-        let (mut at, mut times, mut switched) = (0, Vec::new(), None);
+        let words = if parakeet { Words::Parakeet(crate::parakeet::fetched()) } else { Words::Whisper(Engine::open(&models.join(MODEL)).unwrap()) };
+        let mut follower = Follower { detector, words, tracks: Default::default(), language: None };
+        let (mut at, mut times) = (0, Vec::new());
         while at < length {
             let step = follower.tick().as_millis() as usize * MS;
             let feed = tracks.each_ref().map(|t| t[at.min(t.len())..(at + step).min(t.len())].to_vec());
@@ -181,10 +183,8 @@ mod tests {
             follower.step(feed, false).unwrap();
             times.push((started.elapsed(), follower.tick()));
             at += step;
-            if parakeet && follower.wants_parakeet() { follower.words = Words::Parakeet(crate::parakeet::fetched()); switched = Some(at / MS); }
         }
         follower.step(Default::default(), true).unwrap();
-        if let Some(ms) = switched { println!("switched to Parakeet at {:.1}s", ms as f64 / 1000.0); }
         let late: Vec<_> = times.iter().filter(|(took, tick)| took > tick).collect();
         println!("steps slower than their tick: {}", late.len());
         let times: Vec<Duration> = times.iter().map(|(took, _)| *took).collect();
@@ -195,8 +195,8 @@ mod tests {
         let mean = times.iter().sum::<Duration>() / times.len().max(1) as u32;
         let rss = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().ok()
             .and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0) / 1024;
-        println!("{:.0}s of audio in {} steps: mean {mean:?}, slowest {slowest:?} per step; {} turns, {words} words, language {:?}; rss {rss} MB",
-            length as f64 / RATE as f64, times.len(), turns.len(), follower.language);
+        println!("{:.0}s of audio in {} steps: mean {mean:?}, slowest {slowest:?} per step; {} turns, {words} words; rss {rss} MB",
+            length as f64 / RATE as f64, times.len(), turns.len());
         assert!(!turns.is_empty());
     }
 }

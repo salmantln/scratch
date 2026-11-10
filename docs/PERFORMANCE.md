@@ -66,6 +66,7 @@ Measured with the ignored `measures_accuracy` test (`src-tauri/src/accuracy.rs`)
   | 1.1 | 3–6 | 76% | 8% | 16% |
 
   The threshold had been chosen on synthetic voices; on real ones 0.6 split each person into many voices. It's now 1.0. 1.1 scored the same with fewer voices, but at 1.2 (in an earlier run) people were merged, and naming can't undo a merge, while two labels for one person can be given the same name. Even at 1.0 a three-person call shows more than three labels.
+  Voices heard only for a moment are now folded into the lasting voice nearest them (`speakers::settle`, under 15 s in all): the clustering gave one-word replies voices of their own, so a real 31-minute call between two people showed one voice and nine others of a word or two each (now one). On these meetings ES2002a went from 7 voices to 4 and IS1009a from 12 to 6, for 3 people.
 - **Speed:** the 78 minutes took 6 min 20 s: transcription at 13–18× real time, as with synthetic audio, and telling the voices apart 16–30 s per meeting (about 1.3 minutes per hour of audio).
 - Not measured this way: echo on speakers (AMI used headsets), Bluetooth audio, more than three others, other languages. The scores are on four meetings, which were also the ones used to pick the threshold.
 
@@ -106,12 +107,12 @@ Pyannote segmentation 3.0 and 3D-Speaker ERes2Net (VoxCeleb) through sherpa-onnx
 - Not measured yet: real people on a real call, and more than four voices.
 
 ## Parakeet live transcript
-English meetings switch from Whisper to Parakeet TDT 110M once Whisper has settled the language (`follows_a_recording` with `QUIETNOTE_TEST_PARAKEET=1`, a real 129 s recording, music playing in its second half):
+With Faster English-only live transcript enabled, English meetings use Parakeet TDT 110M (`follows_a_recording` with `QUIETNOTE_TEST_PARAKEET=1`, a real 129 s recording, music playing in its second half). The measurements below were taken when QuietNote switched to Parakeet after automatic language detection:
 
 | | Whisper | Parakeet |
 |---|---|---|
 | Step | every 3 s, 272 ms mean | every 1 s, 130–150 ms mean, plus the sentence being spoken |
-| Memory (RSS) | 660 MB | 210–455 MB (Whisper is freed after the switch) |
+| Memory (RSS) | 660 MB | 210–455 MB (measured after Whisper was freed) |
 | Clean speech (first 73 s) | lost "to check how we can convert" | complete |
 | Over loud music | mostly right | lost one sentence, added a "No." |
 

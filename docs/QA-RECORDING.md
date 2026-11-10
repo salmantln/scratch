@@ -130,8 +130,8 @@ Use a signed build (`npm run tauri build`) for anything involving permissions. D
 | After Stop, the Transcript tab keeps the draft (labelled) until the full transcript replaces it | ✓ auto |
 | Settings → Privacy → "Show the transcript while recording" off: the next recording has no live transcript and uses no extra memory | ☐ |
 | Activity Monitor during a 30-minute call with the live transcript on: memory about 1 GB more than without; the call stays smooth | ☐ |
-| An English meeting switches to Parakeet within the first minute: words then appear about a second after they're said, the sentence being spoken updates as it grows, and memory drops by several hundred MB | ✓ live 2026-10-23 (real recording replayed) ☐ (real call) |
-| A meeting in another language stays with Whisper | ☐ |
+| With Faster English-only live transcript enabled before recording, an English meeting uses Parakeet: words appear about a second after they're said and the sentence being spoken updates as it grows | ✓ model replay 2026-10-23 · ☐ (new setting in a real call) |
+| With the faster English-only setting off, Dutch and mixed-language meetings stay with multilingual Whisper | ☐ |
 
 ### Notes, last time and enhancing (any platform)
 | Check | Status |

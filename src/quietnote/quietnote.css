@@ -919,6 +919,8 @@ svg.hush-transcribing { overflow: visible; }
 
 /* Ask about this meeting: pinned where the recorder sits, answers above the field. */
 .ask-dock { position: sticky; bottom: var(--qn-space-4); z-index: 5; margin: auto 0 var(--qn-space-4); padding: var(--qn-space-2); border-radius: 16px; background: var(--qn-paper); box-shadow: var(--qn-shadow-float); }
+/* The notes scroll behind the bar, never in the gap under it. */
+.ask-dock::after { content: ''; position: absolute; inset: 100% 0 auto; height: var(--qn-space-4); background: var(--qn-paper); }
 .dark .ask-dock { background: var(--qn-card); }
 .ask-answers { max-height: min(50vh, 420px); overflow-y: auto; padding: var(--qn-space-2) var(--qn-space-3) var(--qn-space-3); display: grid; gap: var(--qn-space-4); }
 .ask-answer { display: grid; gap: var(--qn-space-2); font-size: 14px; line-height: 22px; }

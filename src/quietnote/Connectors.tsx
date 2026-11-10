@@ -119,7 +119,7 @@ export function ConnectionsDialog({ detectsCalls = false, calendarOn = false, co
 export type IssueLink = { index: number; label: string; url: string };
 export function SendDialog({ meeting, connections, lastTargets, onSent, onClose }: {
   meeting: Meeting; connections: storage.Connections; lastTargets: Partial<Record<storage.Service, string>>;
-  onSent: (service: storage.Service, target: string, links: IssueLink[]) => Promise<void>; onClose: () => void;
+  onSent: (service: storage.Service, target: string, links: IssueLink[]) => Promise<boolean>; onClose: () => void;
 }) {
   const id = useId();
   const services = (['linear', 'github'] as const).filter(s => connections[s]);
@@ -131,6 +131,8 @@ export function SendDialog({ meeting, connections, lastTargets, onSent, onClose 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [results, setResults] = useState<{ text: string; sent: storage.Sent }[] | null>(null);
+  const [links, setLinks] = useState<IssueLink[]>([]);
+  const [linksSaved, setLinksSaved] = useState(true);
   const remembered = useRef(lastTargets);
   useEffect(() => {
     let cancelled = false;
@@ -148,17 +150,26 @@ export function SendDialog({ meeting, connections, lastTargets, onSent, onClose 
     setBusy(true); setError('');
     try {
       const sent = await storage.sendIssues(service, target, picked.map(a => issueFor(a, meeting.metadata)));
-      const links = picked.flatMap((a, i) => sent[i]?.label && sent[i]?.url ? [{ index: a.index, label: sent[i].label!, url: sent[i].url! }] : []);
-      await onSent(service, target, links);
+      const created = picked.flatMap((a, i) => sent[i]?.label && sent[i]?.url ? [{ index: a.index, label: sent[i].label!, url: sent[i].url! }] : []);
+      setLinks(created);
       setResults(picked.map((a, i) => ({ text: a.text, sent: sent[i] ?? { label: null, url: null, error: 'No response for this item.' } })));
+      try { setLinksSaved(await onSent(service, target, created)); }
+      catch { setLinksSaved(false); }
     } catch (e) { setError(`Couldn’t send to ${serviceName(service)}. ${message(e)}`); }
+    finally { setBusy(false); }
+  }
+  async function retryLinks() {
+    setBusy(true);
+    try { setLinksSaved(await onSent(service, target, links)); }
+    catch { setLinksSaved(false); }
     finally { setBusy(false); }
   }
   return <Modal title={results ? `Sent to ${serviceName(service)}` : 'Send action items'} onEscape={busy ? undefined : onClose} className="send-dialog">
     {results ? <>
       <ul className="send-results">{results.map((r, i) => <li key={i} className={r.sent.error ? 'failed' : ''}><Icon name={r.sent.error ? 'info' : 'check'} size={15} /><span><span className="action-text">{r.text}</span>
         {r.sent.error ? <span className="field-error">{r.sent.error}</span> : <button className="action-link" onClick={() => void storage.openLink(r.sent.url!)}>{r.sent.label}</button>}</span></li>)}</ul>
-      <div className="modal-actions"><button className="primary" onClick={onClose}>Done</button></div>
+      {!linksSaved && <p className="field-error" role="alert">The issues were created, but their links haven’t been saved to this meeting. Retry saving the links before closing QuietNote.</p>}
+      <div className="modal-actions">{!linksSaved && <button className="secondary" disabled={busy} onClick={() => void retryLinks()}>{busy ? 'Saving…' : 'Retry saving links'}</button>}<button className="primary" disabled={busy} onClick={onClose}>Done</button></div>
     </> : <form onSubmit={e => { e.preventDefault(); if (target && picked.length) void send(); }}>
       {services.length > 1 && <div className="field"><label htmlFor={`${id}-service`}>Send to</label><select id={`${id}-service`} value={service} disabled={busy} onChange={e => setService(e.target.value as storage.Service)}>{services.map(s => <option key={s} value={s}>{serviceName(s)}</option>)}</select></div>}
       <div className="field"><label htmlFor={`${id}-target`}>{kind}</label><select id={`${id}-target`} value={target} disabled={busy || !targets?.length} onChange={e => setTarget(e.target.value)}>

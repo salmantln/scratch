@@ -360,6 +360,7 @@ export function Settings({ recording, detectsCalls = false, liveTranscript = fal
         </section>}
         {recording && <section><h2>While recording</h2>
           {liveTranscript && toggle('liveTranscript', 'Show the transcript while recording', 'A rough draft a few seconds behind, made again in full when you stop. Uses up to 1 GB more memory.', true)}
+          {liveTranscript && mac && values.liveTranscript !== false && toggle('fastEnglishLiveTranscript', 'Faster English-only live transcript', 'Uses a faster English-only model during recording. Leave off for Dutch or mixed-language meetings. Applies from the next recording.', false)}
           {toggle('echoCancellation', 'Remove call audio from your microphone', 'Keeps the others’ words out of your track. Turn it off if your voice sounds cut off; it applies from the next recording.', true)}
           {mac && toggle('pauseMedia', 'Pause music when recording starts', 'So it isn’t recorded too. Nothing starts playing again afterwards.', true)}
         </section>}
@@ -403,7 +404,7 @@ export function Settings({ recording, detectsCalls = false, liveTranscript = fal
         <p className="body-copy">QuietNote is open source under the GNU Affero General Public License, version 3. The code it takes from Scratch stays under the MIT license.</p>
         {desktop && <Support />}
         {recording && <p className="body-copy">Transcription uses <a href="https://github.com/ggml-org/whisper.cpp" target="_blank" rel="noreferrer">whisper.cpp</a> (MIT) with OpenAI’s Whisper large-v3-turbo model (MIT) and the Silero voice activity detector (MIT), all running on this device. Echo cancellation is WebRTC’s AEC3, through <a href="https://github.com/dignifiedquire/sonora" target="_blank" rel="noreferrer">Sonora</a> (BSD-3-Clause).</p>}
-        {recording && mac && <p className="body-copy">Voices are told apart, and English live transcripts are made, with <a href="https://github.com/k2-fsa/sherpa-onnx" target="_blank" rel="noreferrer">sherpa-onnx</a> (Apache-2.0) and ONNX Runtime (MIT), using pyannote segmentation 3.0 (MIT), 3D-Speaker ERes2Net (Apache-2.0) and NVIDIA’s Parakeet TDT 110M (CC BY 4.0).</p>}
+        {recording && mac && <p className="body-copy">Voices are told apart, and the optional faster English-only live transcript is made, with <a href="https://github.com/k2-fsa/sherpa-onnx" target="_blank" rel="noreferrer">sherpa-onnx</a> (Apache-2.0) and ONNX Runtime (MIT), using pyannote segmentation 3.0 (MIT), 3D-Speaker ERes2Net (Apache-2.0) and NVIDIA’s Parakeet TDT 110M (CC BY 4.0).</p>}
         <p className="body-copy">Service logos in Connections come from Iconify “logos” (CC0), vscode-icons (MIT) and Simple Icons (CC0). Trademarks belong to their owners. Apple and Things icons are read from apps installed on this Mac.</p>
       </>}
     </div>
